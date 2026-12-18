@@ -52,6 +52,10 @@ def _vision_factory(orig, only_suffix=None):
         prefix = kwargs.get("prefix", "")
         if only_suffix is not None and not prefix.endswith(only_suffix):
             return m
+        # Pipeline parallel: ranks that do not own the vision tower build it on the meta
+        # device (no data). Nothing to offload there, and copying a meta tensor raises.
+        if any(p.is_meta for p in m.parameters()):
+            return m
         return _vision_offloader_get().wrap_modules(iter([m]))[0]
 
     make.__bonsai_ext__ = True

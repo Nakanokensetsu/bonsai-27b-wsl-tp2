@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Download the vLLM-format Ternary-Bonsai-2.5-27B (~11 GB, vision tower and MTP head included).
+# Download the vLLM-format Ternary-Bonsai-2.5-27B (vision tower and MTP head included).
 # usage: ./model/prepare_model.sh [model_dir]   (default: ./models/bonsai-27b)
-#   MODEL=2 ./model/prepare_model.sh   -> previous Bonsai 2 27B (+ vision tower + Japanese MTP head)
+#   default                                     -> 2.5 in PTQ1_0 (5 trits per byte, 1.75 bpw, ~10 GB). Same outputs as the 2-bit pack
+#   MODEL=2.5-2bit ./model/prepare_model.sh     -> 2.5 in the 2-bit pack (~11 GB)
+#   MODEL=2 ./model/prepare_model.sh            -> previous Bonsai 2 27B (+ vision tower + Japanese MTP head)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DIR=${1:-$PWD/models/bonsai-27b}
 PY=venv/bin/python
 
-if [ "${MODEL:-2.5}" = 2.5 ]; then
+MODEL=${MODEL:-2.5}
+if [ "$MODEL" = 2.5 ] || [ "$MODEL" = 2.5-ptq1 ]; then
+  # 2-bit pack repacked losslessly to PTQ1_0: bit-identical outputs, +21% KV pool, ~+10% single-stream decode (measured on vLLM 0.34.0)
+  venv/bin/hf download nakanokensetsu/Ternary-Bonsai-2.5-27B-vllm-PTQ1 --local-dir "$DIR" --exclude "*.py"
+  cp -n model/preprocessor_config.json model/video_preprocessor_config.json "$DIR/"
+elif [ "$MODEL" = 2.5-2bit ]; then
   # Converted from prism-ml/Ternary-Bonsai-2.5-27B-GGUF (PQ2_0-mtp). Its MTP head is used as is.
   venv/bin/hf download nakakennnn/Ternary-Bonsai-2.5-27B-vllm --local-dir "$DIR" --exclude "*.py"
 else

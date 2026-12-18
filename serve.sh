@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve Ternary-Bonsai-2-27B on 2x 12 GB GPUs (TP=2) with an OpenAI-compatible API.
+# Serve Ternary-Bonsai-2.5-27B on 2x 12 GB GPUs (TP=2) with an OpenAI-compatible API.
 # Every feature below is a plain environment variable; set it to 0/empty to turn it off.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -28,6 +28,7 @@ export PRISM_FUSED_I8_MAX=${PRISM_FUSED_I8_MAX:-384} # int8 prefill without expa
 export VLLM_SOLO_LPT=${VLLM_SOLO_LPT:-1584}          # prefill tokens/step when nobody is decoding
 export VLLM_STEP_PREFILL_CAP=${VLLM_STEP_PREFILL_CAP:-256}  # prefill tokens/step while others decode
 export VLLM_PREFILL_EVERY=${VLLM_PREFILL_EVERY:-3}   # mix prefill into 1 of every 3 steps
+export VLLM_STEP_CAP_INCL_DECODE=${VLLM_STEP_CAP_INCL_DECODE:-1}  # the cap above counts decode rows too, so a mixed step stays at 256 rows (GEMM tiles are 128)
 export VLLM_PRIO_PREEMPT=${VLLM_PRIO_PREEMPT:-1}     # preempt lower-priority requests when slots are full
 export VLLM_PRIO_KV_THRESH=${VLLM_PRIO_KV_THRESH:-0.95}   # ...or when KV usage is above this
 # memory

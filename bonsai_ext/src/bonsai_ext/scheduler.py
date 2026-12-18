@@ -4,6 +4,10 @@ Re-implements the 0.32 scheduler patch through overrides instead of edits:
   VLLM_STEP_PREFILL_CAP=N  while someone decodes, at most N prefill tokens per step, handed out
                            shortest-remaining-first (Sarathi-Serve style). 0 = off.
   VLLM_PREFILL_EVERY=N     with the cap on, only every N-th step carries prefill.
+  VLLM_STEP_CAP_INCL_DECODE=1  the cap counts the decode rows of the step too (prefill gets
+                           CAP - decode rows, at least 64), so a mixed step stays at CAP rows.
+                           2026-12-04: GEMM tiles are 128 rows, so 256 -> 272 rows costs ~30% more
+                           per linear layer (2-bit and PTQ1 alike). 0 = off (cap = prefill only).
   VLLM_SOLO_LPT=N          a lone prefill (nothing else running or waiting) is also chunked to N
                            tokens/step, so a short request arriving mid-way waits <1 step. 0 = off.
   VLLM_PRIO_PREEMPT=1      policy=priority: when slots are full (or KV usage >= VLLM_PRIO_KV_THRESH)
@@ -25,6 +29,7 @@ from vllm.v1.core.sched.scheduler import PauseState
 _SOLO_LPT = int(os.environ.get("VLLM_SOLO_LPT", "0"))
 _STEP_PREFILL_CAP = int(os.environ.get("VLLM_STEP_PREFILL_CAP", "0"))
 _PREFILL_EVERY = int(os.environ.get("VLLM_PREFILL_EVERY", "0"))
+_CAP_INCL_DECODE = os.environ.get("VLLM_STEP_CAP_INCL_DECODE", "0") == "1"
 _PRIO_PREEMPT = int(os.environ.get("VLLM_PRIO_PREEMPT", "0"))
 _PRIO_KV_THRESH = float(os.environ.get("VLLM_PRIO_KV_THRESH", "0"))
 _PRIO_KV_GAP = float(os.environ.get("VLLM_PRIO_KV_GAP", "1.0"))
@@ -63,6 +68,11 @@ class BonsaiScheduler(AsyncScheduler):
                 self._step_prefill_alloc = {}
                 return
         left = _STEP_PREFILL_CAP
+        if _CAP_INCL_DECODE:
+            spec = self.vllm_config.speculative_config
+            rows_per_decode = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+            n_decode = sum(1 for r in self.running if r.num_computed_tokens >= r.num_prompt_tokens)
+            left = max(64, _STEP_PREFILL_CAP - n_decode * rows_per_decode)
         alloc: dict[str, int] = {}
         for rem, rid in sorted(cands):
             alloc[rid] = min(rem, left)
