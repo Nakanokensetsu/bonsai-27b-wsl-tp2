@@ -495,8 +495,12 @@ def _oscar_decode_stage1(
     KREC: tl.constexpr,
     S_POS: tl.constexpr,
     D: tl.constexpr,
+    ROWK=None,
+    HAS_ROWK: tl.constexpr = False,
 ):
-    """Grid (B, Hk, NUM_SPLITS + window tiles). Splits cover the quantized range
+    """Grid (B, Hk, NUM_SPLITS + window tiles). HAS_ROWK (freekv): the split
+    programs of rows with ROWK > 0 compute and write nothing (freekv's sparse
+    kernel fills those slots); every other program is unchanged. Splits cover the quantized range
     [min(SINK, r0), r0) with r0 = L - RECENT; the remaining programs cover the recent
     window one tile each, then (SINK > 0) one tile for the sink [0, min(SINK, r0))."""
     W: tl.constexpr = D // 4
@@ -529,6 +533,8 @@ def _oscar_decode_stage1(
         per = tl.cdiv(tl.cdiv(r0 - s0, NUM_SPLITS), BLOCK_N) * BLOCK_N
         start = s0 + sp * per
         end = tl.minimum(start + per, r0)
+        if HAS_ROWK:
+            end = tl.where(tl.load(ROWK + b) > 0, start, end)
         for t0 in range(start, end, BLOCK_N):
             offs_n = t0 + tl.arange(0, BLOCK_N)
             nmask = offs_n < end
@@ -613,11 +619,16 @@ def _oscar_decode_stage1(
         MID + b * s_mb + (hk * G + offs_g)[:, None] * s_mh + sp * s_ms + offs_j[None, :]
     )
     om = gmask[:, None] & (l_i > 0)[:, None]
+    lm = gmask
+    if HAS_ROWK:
+        mine = (sp >= NUM_SPLITS) | (tl.load(ROWK + b) == 0)
+        om = om & mine
+        lm = lm & mine
     tl.store(op, (a0 + am) / l_safe, mask=om)
     tl.store(op + W, (a1 + am) / l_safe, mask=om)
     tl.store(op + 2 * W, (a2 + am) / l_safe, mask=om)
     tl.store(op + 3 * W, (a3 + am) / l_safe, mask=om)
-    tl.store(MID + b * s_mb + (hk * G + offs_g) * s_mh + sp * s_ms + D, lse, mask=gmask)
+    tl.store(MID + b * s_mb + (hk * G + offs_g) * s_mh + sp * s_ms + D, lse, mask=lm)
 
 
 @triton.jit
@@ -653,9 +664,12 @@ def _oscar_decode_stage2(
 
 
 def oscar_decode(
-    query, kv_cache, block_table, seq_lens, win, stage, scale, mid, qr, out
+    query, kv_cache, block_table, seq_lens, win, stage, scale, mid, qr, out,
+    sparse=None,
 ):
-    """Query (B, Hq, D) unrotated; mid/qr/out from decode_workspace()."""
+    """Query (B, Hq, D) unrotated; mid/qr/out from decode_workspace().
+    sparse: optional callable(qr, ns_q) launched between the rotation and stage 1
+    (freekv: fills the split slots of selecting rows; then ``sparse.row_k``)."""
     B, Hq = query.shape[0], query.shape[1]
     stk, stv, ssc, chk = stage
     Hk = stk.shape[1]
@@ -666,6 +680,9 @@ def oscar_decode(
     _rot_q_kernel[(B * Hq,)](
         query, qr, query.stride(0), query.stride(1), HQ=Hq, D=D, num_warps=1
     )
+    row_k = None
+    if sparse is not None:
+        row_k = sparse(qr, ns_q)
     _oscar_decode_stage1[(B, Hk, ns_q + f.window_tiles)](
         qr,
         kv_cache,
@@ -702,6 +719,8 @@ def oscar_decode(
         KREC=f.krec,
         S_POS=s_pos,
         D=D,
+        ROWK=row_k,
+        HAS_ROWK=row_k is not None,
         num_warps=4,
         num_stages=1,
     )

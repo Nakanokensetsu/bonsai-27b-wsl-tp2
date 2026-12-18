@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Install stock vLLM 0.34.0 + the bonsai_ext plugin + the prism-ternary plugin fork into ./venv
+# Install stock vLLM 0.35.0 + the bonsai_ext plugin + the prism-ternary plugin fork into ./venv
 # Needs: uv (https://docs.astral.sh/uv/), git, an NVIDIA driver that supports CUDA 13.0, ~25 GB free disk.
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$PWD
 
-# 1. Python venv with vLLM 0.34.0, torch 2.14.0 (CUDA 13.0) and every other package pinned to the versions I run
+# 1. Python venv with vLLM 0.35.0, torch 2.14.0 (CUDA 13.0) and every other package pinned to the versions I run.
+#    vLLM 0.35.0 pulls the CPU builds of torchaudio/torchvision (only used on the CPU here), hence the two PyTorch indexes.
 [ -d venv ] || uv venv --python 3.12 venv
-uv pip install --python venv/bin/python --torch-backend=cu130 -r requirements-lock.txt
+uv pip install --python venv/bin/python -r requirements-lock.txt --index-strategy unsafe-best-match \
+  --extra-index-url https://download.pytorch.org/whl/cu130 --extra-index-url https://download.pytorch.org/whl/cpu
 
 # 2. CUDA 13.0 compiler for the plugin's JIT kernels (pip wheels, no system CUDA install needed)
 [ -d cuda130 ] || uv pip install --python venv/bin/python --link-mode=copy --target cuda130 \
@@ -23,7 +25,8 @@ for d in /usr/lib/wsl/lib /usr/lib/x86_64-linux-gnu; do   # driver library (WSL2
 done
 
 # 3. Bonsai additions as a vLLM plugin (vLLM itself stays stock): OSCAR KV, priority preemption,
-#    step prefill cap, SSD embeddings, vision offload, WSL2 KV-offload fix, TurboQuant fast decode (vllm#53060)
+#    step prefill cap, SSD embeddings, vision offload, WSL2 KV-offload fix, TurboQuant fast decode (vllm#53060),
+#    per-request Japanese mixing guard and FreeKV-style tile selection (both off unless asked for)
 uv pip install --python venv/bin/python -e ./bonsai_ext
 
 # 4. The quantized-weight plugin (TP=2, int8 prefill, dp4a decode, int8 all-reduce)

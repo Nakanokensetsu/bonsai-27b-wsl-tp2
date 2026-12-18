@@ -34,6 +34,40 @@ _PRIO_PREEMPT = int(os.environ.get("VLLM_PRIO_PREEMPT", "0"))
 _PRIO_KV_THRESH = float(os.environ.get("VLLM_PRIO_KV_THRESH", "0"))
 _PRIO_KV_GAP = float(os.environ.get("VLLM_PRIO_KV_GAP", "1.0"))
 
+# 2026-12-10: knobs can be overridden while running through a JSON file, e.g.
+#   echo '{"SOLO_LPT": 512, "log": true}' > /dev/shm/bonsai_sched.json
+# Keys: SOLO_LPT, STEP_PREFILL_CAP, PREFILL_EVERY, CAP_INCL_DECODE (0/1), log (per-step prefill log).
+# Delete the file to go back to the environment values. Re-read at most once a second.
+_KNOB_FILE = "/dev/shm/bonsai_sched.json"
+_knob_cache = {"t": 0.0, "mtime": None, "v": {}}
+
+
+def _knobs() -> dict:
+    now = time.monotonic()
+    if now - _knob_cache["t"] < 1.0:
+        return _knob_cache["v"]
+    _knob_cache["t"] = now
+    try:
+        m = os.stat(_KNOB_FILE).st_mtime
+    except OSError:
+        _knob_cache["mtime"], _knob_cache["v"] = None, {}
+        return _knob_cache["v"]
+    if m != _knob_cache["mtime"]:
+        try:
+            import json
+            with open(_KNOB_FILE) as f:
+                v = json.load(f)
+            _knob_cache["v"] = v if isinstance(v, dict) else {}
+        except Exception:
+            _knob_cache["v"] = {}
+        _knob_cache["mtime"] = m
+    return _knob_cache["v"]
+
+
+def _k(name: str, default):
+    v = _knobs().get(name)
+    return default if v is None else type(default)(v)
+
 
 class BonsaiScheduler(AsyncScheduler):
     _step_prefill_alloc: dict[str, int] | None = None
@@ -45,8 +79,9 @@ class BonsaiScheduler(AsyncScheduler):
     def _plan_step_prefill(self) -> None:
         self._step_prefill_alloc = None
         num_running, num_waiting = self.get_request_counts()
-        self._solo_prefill = _SOLO_LPT > 0 and num_running + num_waiting == 1
-        if _STEP_PREFILL_CAP <= 0:
+        self._solo_prefill = _k('SOLO_LPT', _SOLO_LPT) > 0 and num_running + num_waiting == 1
+        step_cap = _k('STEP_PREFILL_CAP', _STEP_PREFILL_CAP)
+        if step_cap <= 0:
             return
         if not any(r.num_computed_tokens >= r.num_prompt_tokens for r in self.running):
             return  # nobody decoding: nothing to protect
@@ -62,17 +97,18 @@ class BonsaiScheduler(AsyncScheduler):
                 cands.append((max(r.num_prompt_tokens - r.num_computed_tokens, 1), r.request_id))
         if not cands:
             return
-        if _PREFILL_EVERY > 1:
+        every = _k('PREFILL_EVERY', _PREFILL_EVERY)
+        if every > 1:
             self._prefill_step_ctr += 1
-            if self._prefill_step_ctr % _PREFILL_EVERY:
+            if self._prefill_step_ctr % every:
                 self._step_prefill_alloc = {}
                 return
-        left = _STEP_PREFILL_CAP
-        if _CAP_INCL_DECODE:
+        left = step_cap
+        if _k('CAP_INCL_DECODE', int(_CAP_INCL_DECODE)):
             spec = self.vllm_config.speculative_config
             rows_per_decode = 1 + (spec.num_speculative_tokens if spec is not None else 0)
             n_decode = sum(1 for r in self.running if r.num_computed_tokens >= r.num_prompt_tokens)
-            left = max(64, _STEP_PREFILL_CAP - n_decode * rows_per_decode)
+            left = max(64, step_cap - n_decode * rows_per_decode)
         alloc: dict[str, int] = {}
         for rem, rid in sorted(cands):
             alloc[rid] = min(rem, left)
@@ -87,7 +123,8 @@ class BonsaiScheduler(AsyncScheduler):
         if self._step_prefill_alloc is not None:
             cap = self._step_prefill_alloc.get(request.request_id, 0)
         if self._solo_prefill:
-            cap = _SOLO_LPT if cap is None else min(cap, _SOLO_LPT)
+            solo = _k('SOLO_LPT', _SOLO_LPT)
+            cap = solo if cap is None else min(cap, solo)
         return cap
 
     # ---- where upstream clips a chunk ---------------------------------------
@@ -142,6 +179,20 @@ class BonsaiScheduler(AsyncScheduler):
         self.running.remove(victim)
         self._preempt_request(victim, ts, drop_stale_output=self.requires_kv_delivery)
 
+    def _log_step(self, out) -> None:
+        import logging
+        n = getattr(out, "num_scheduled_tokens", {}) or {}
+        pre = {}
+        for r in self.running:
+            k = n.get(r.request_id)
+            if k and k > 2:
+                pre[r.request_id[-6:]] = (k, r.num_prompt_tokens)
+        logging.getLogger("bonsai_ext").warning(
+            "sched step total=%d reqs=%d prefill=%s alloc=%s solo=%s",
+            sum(n.values()), len(n), pre,
+            None if self._step_prefill_alloc is None else {k[-6:]: v for k, v in self._step_prefill_alloc.items()},
+            self._solo_prefill)
+
     def schedule(self, throttle_prefills: bool = False):
         self._plan_step_prefill()
         hidden = None
@@ -154,7 +205,10 @@ class BonsaiScheduler(AsyncScheduler):
                 hidden = kvh
                 self.kv_holding_waiting = create_request_queue(self.policy)
         try:
-            return super().schedule(throttle_prefills)
+            out = super().schedule(throttle_prefills)
+            if _knobs().get("log"):
+                self._log_step(out)
+            return out
         finally:
             if hidden is not None:
                 added = self.kv_holding_waiting

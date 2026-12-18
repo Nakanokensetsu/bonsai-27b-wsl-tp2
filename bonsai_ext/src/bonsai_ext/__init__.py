@@ -12,6 +12,8 @@ vLLM itself stays unmodified. What this plugin adds and through which hook:
     (VLLM_VISION_CPU_OFFLOAD_GB), min_p / logit_bias with MTP: small wrappers below.
   - SSD KV tier: refresh block mtime on store/load so the prune deletes truly least-recently
     used blocks first (BONSAI_KV_FS_TOUCH=1, kv_fs_touch.py).
+  - Japanese script / sub-word mixing guard, per request (BONSAI_JA_GUARD=1, ja_guard.py).
+  - Language-aware output-layer logit correction, per request (BONSAI_LANGFIX=1, langfix.py).
 Every piece is a no-op unless its env var / CLI flag is set, except the module
 replacement, which only matters when a turboquant_* KV dtype is used.
 """
@@ -24,6 +26,26 @@ from pathlib import Path
 
 logger = logging.getLogger("bonsai_ext")
 _VENDOR = Path(__file__).with_name("vendor")
+
+# 2026-12-14: この venv の Python(uv の standalone 版)には os.memfd_create が無い。
+# KV 退避の RAM の段を 2GiB より大きくすると SharedOffloadRegion が複数区画になり
+# os.memfd_create を呼んで起動に失敗する。同じ Linux のシステムコールを libc 経由で呼ぶ代わりを入れる。
+if not hasattr(os, "memfd_create") and sys.platform.startswith("linux"):
+    import ctypes
+
+    _libc = ctypes.CDLL(None, use_errno=True)
+    _memfd = _libc.memfd_create
+    _memfd.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    _memfd.restype = ctypes.c_int
+
+    def _memfd_create(name, flags=1):  # 1 = MFD_CLOEXEC(標準の os.memfd_create の既定)
+        fd = _memfd(name.encode() if isinstance(name, str) else name, flags)
+        if fd < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+        return fd
+
+    os.memfd_create = _memfd_create
 
 # upstream module name -> vendored file
 VENDORED = {
@@ -117,6 +139,9 @@ def _patch_min_p_with_spec() -> None:
     # logit_bias already apply at every draft position. Upstream still rejects them.
     from vllm.sampling_params import SamplingParams
 
+    # 0.35: upstream dropped the check (vllm#67061), so there is nothing to patch.
+    if not hasattr(SamplingParams, "_validate_spec_decode"):
+        return
     if getattr(SamplingParams._validate_spec_decode, "__bonsai_ext__", False):
         return
 
@@ -125,6 +150,28 @@ def _patch_min_p_with_spec() -> None:
 
     _validate_spec_decode.__bonsai_ext__ = True
     SamplingParams._validate_spec_decode = _validate_spec_decode
+
+
+def _install_ja_guard() -> None:
+    """BONSAI_JA_GUARD=1: add bonsai_ext.ja_guard.JaScriptGuard to the V2 custom logits
+    processors (frontend validation and model runner), next to any --logits-processors."""
+    if os.environ.get("BONSAI_JA_GUARD") != "1":
+        return
+    from vllm.v1.worker.gpu.sample.logits_processor import loader
+
+    if getattr(loader._load_v2_logitsprocs, "_bonsai_ja", False):
+        return
+    orig = loader._load_v2_logitsprocs
+
+    def load(logits_processors):
+        from bonsai_ext.ja_guard import JaScriptGuard
+
+        return orig(logits_processors) + [JaScriptGuard]
+
+    load._bonsai_ja = True
+    loader._load_v2_logitsprocs = load
+    loader._cached_load_v2_logitsprocs.cache_clear()
+    logger.info("bonsai_ext: JaScriptGuard added to logits processors")
 
 
 def register() -> None:
@@ -142,4 +189,11 @@ def register() -> None:
     from bonsai_ext import kv_fs_touch
 
     kv_fs_touch.install()
+    from bonsai_ext import freekv_runner
+
+    freekv_runner.install()
+    _install_ja_guard()
+    from bonsai_ext import langfix
+
+    langfix.install()
     logger.info("bonsai_ext: loaded (vendored %d modules, %d OSCAR dtypes)", len(VENDORED), len(OSCAR_DTYPES))

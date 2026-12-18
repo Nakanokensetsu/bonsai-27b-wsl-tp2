@@ -67,6 +67,7 @@ from vllm.v1.attention.ops.flydsl_turboquant_decode import (
     is_flydsl_gqa6_available,
 )
 from vllm.v1.attention.ops import oscar_kv
+from bonsai_ext.vendor import freekv as _freekv
 from vllm.v1.attention.ops.triton_turboquant_decode import (
     _tq_full_dequant_kv,
     _use_fp8_e4b15,
@@ -1651,9 +1652,51 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             mid, qr, out = (
                 torch.empty(shape, dtype=dt, device=query.device) for shape, dt in specs
             )
+        # BONSAI_FREEKV=1: tile-selected decode for the rows whose request asks for
+        # it (freekv_runner: per-token budgets in freekv.ROW_K; 0 = this stock decode,
+        # bit-identical). Decode path only; continuation-prefill chunks stay dense.
+        summ = self._freekv_summaries(layer, kv_cache, win) if workspace else None
+        if summ is not None:
+            return _freekv.freekv_decode(
+                query, kv_cache, block_table, seq_lens, win, stage, self.scale,
+                mid, qr, out, summ, _freekv.row_buffer(query.device),
+                _freekv.max_tiles(),
+            )
         return oscar_kv.oscar_decode(
             query, kv_cache, block_table, seq_lens, win, stage, self.scale, mid, qr, out
         )
+
+    def _freekv_summaries(self, layer, kv_cache, win):
+        """This layer's tile summaries, or None when the layer decodes dense."""
+        if not _freekv.enabled():
+            return None
+        summ = getattr(layer, "_fk_summ", None)
+        if summ is False:
+            return None
+        if summ is not None and (
+            summ.mean.shape[0] == kv_cache.shape[0]
+            and summ.mean.device == kv_cache.device
+        ):
+            return summ
+        if _freekv.layer_index(layer.layer_name) < _freekv.dense_below():
+            layer._fk_summ = False
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            logger.warning(
+                "FreeKV: %s summaries allocated during graph capture", layer.layer_name
+            )
+        summ = _freekv.TileSummaries(
+            kv_cache.shape[0], self.num_kv_heads, win.page, self.head_size,
+            kv_cache.device,
+        )
+        layer._fk_summ = summ
+        logger.info(
+            "FreeKV: %s per-request selection (max %d tokens/KV head), summaries %.1f MiB",
+            layer.layer_name,
+            _freekv.max_tiles() * _freekv.TILE,
+            (summ.mean.numel() * 2 + summ.tag.numel() * 4) / 2**20,
+        )
+        return summ
 
     def _dispatch_decode_soa(self, **kwargs):
         """SoA-aware Triton decode — fallback for FlyDSL-ineligible layers.
