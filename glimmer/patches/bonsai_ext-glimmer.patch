@@ -1,7 +1,6 @@
-diff -ruN a/bonsai_ext/__init__.py b/bonsai_ext/__init__.py
 --- a/bonsai_ext/__init__.py
 +++ b/bonsai_ext/__init__.py
-@@ -196,4 +196,19 @@
+@@ -196,4 +196,22 @@
      from bonsai_ext import langfix
  
      langfix.install()
@@ -12,6 +11,9 @@ diff -ruN a/bonsai_ext/__init__.py b/bonsai_ext/__init__.py
 +    from bonsai_ext import parser_drop_cache
 +
 +    parser_drop_cache.install()
++    from bonsai_ext import dflash_ssd_embed
++
++    dflash_ssd_embed.install()
 +    if os.environ.get("BONSAI_EXL3") == "1":
 +        # vllm-quantpack からは EXL3 の読み込みだけを使う(KV や他機種向けの差し替えは、この拡張と順番がぶつかる)
 +        from vllm.model_executor.layers.quantization import register_quantization_config
@@ -21,7 +23,6 @@ diff -ruN a/bonsai_ext/__init__.py b/bonsai_ext/__init__.py
 +        register_quantization_config("exl3")(Exl3Config)
 +        patch_embedding_layers(logger)
      logger.info("bonsai_ext: loaded (vendored %d modules, %d OSCAR dtypes)", len(VENDORED), len(OSCAR_DTYPES))
-diff -ruN a/bonsai_ext/models.py b/bonsai_ext/models.py
 --- a/bonsai_ext/models.py
 +++ b/bonsai_ext/models.py
 @@ -74,6 +74,9 @@
@@ -34,7 +35,6 @@ diff -ruN a/bonsai_ext/models.py b/bonsai_ext/models.py
          # 0.34+: on CUDA, Qwen3.5 lives in vllm.models.qwen3_5.nvidia (new eager+breakable-graph code).
          for name in ("vllm.models.qwen3_5.nvidia.model", "vllm.models.qwen3_5.nvidia.mtp"):
              try:
-diff -ruN a/bonsai_ext/scheduler.py b/bonsai_ext/scheduler.py
 --- a/bonsai_ext/scheduler.py
 +++ b/bonsai_ext/scheduler.py
 @@ -29,6 +29,9 @@
@@ -47,7 +47,45 @@ diff -ruN a/bonsai_ext/scheduler.py b/bonsai_ext/scheduler.py
  _CAP_INCL_DECODE = os.environ.get("VLLM_STEP_CAP_INCL_DECODE", "0") == "1"
  _PRIO_PREEMPT = int(os.environ.get("VLLM_PRIO_PREEMPT", "0"))
  _PRIO_KV_THRESH = float(os.environ.get("VLLM_PRIO_KV_THRESH", "0"))
-@@ -83,8 +86,13 @@
+@@ -69,12 +72,37 @@
+     return default if v is None else type(default)(v)
+ 
+ 
++# VLLM_SPEC_BY_BATCH="4:5,8:3,16:0": draft 5 tokens while up to 4 requests are scheduled, 3 up to 8, none
++# above (2026-12-23, Glimmer + DFlash2). Needs num_speculative_tokens_per_batch_size in the speculative
++# config, whose ranges decide which decode graphs are captured; this only picks among them, so it can
++# be changed while running (knob SPEC_BY_BATCH).
++_SPEC_BY_BATCH = os.environ.get("VLLM_SPEC_BY_BATCH", "")
++
++
++def _spec_table(text: str, n: int, max_k: int) -> list[int]:
++    rules = sorted((int(b), min(int(k), max_k)) for b, k in (p.split(":") for p in text.split(",")))
++    return [0] + [next((k for b, k in rules if i <= b), rules[-1][1]) for i in range(1, n + 1)]
++
++
+ class BonsaiScheduler(AsyncScheduler):
+     _step_prefill_alloc: dict[str, int] | None = None
+     _solo_prefill: bool = False
+     _prio_kv_last: float = 0.0
+     _prefill_step_ctr: int = -1
+ 
++    _spec_text: str = ""
++
++    def _pick_spec_len(self) -> None:
++        if self.dynamic_sd_lookup is None:
++            return
++        text = _k("SPEC_BY_BATCH", _SPEC_BY_BATCH)
++        if text and text != self._spec_text:
++            try:
++                self.dynamic_sd_lookup = _spec_table(text, len(self.dynamic_sd_lookup) - 1, self.num_spec_tokens)
++            except ValueError:
++                pass  # malformed: keep the table in use
++            self._spec_text = text
++
+     # ---- per-step planning -------------------------------------------------
+     def _plan_step_prefill(self) -> None:
+         self._step_prefill_alloc = None
+@@ -83,8 +111,13 @@
          step_cap = _k('STEP_PREFILL_CAP', _STEP_PREFILL_CAP)
          if step_cap <= 0:
              return
@@ -63,7 +101,7 @@ diff -ruN a/bonsai_ext/scheduler.py b/bonsai_ext/scheduler.py
          cands = [
              (r.num_prompt_tokens - r.num_computed_tokens, r.request_id)
              for r in self.running
-@@ -98,10 +106,23 @@
+@@ -98,10 +131,23 @@
          if not cands:
              return
          every = _k('PREFILL_EVERY', _PREFILL_EVERY)
@@ -89,7 +127,14 @@ diff -ruN a/bonsai_ext/scheduler.py b/bonsai_ext/scheduler.py
                  return
          left = step_cap
          if _k('CAP_INCL_DECODE', int(_CAP_INCL_DECODE)):
-diff -ruN a/bonsai_ext/vendor/oscar_kv.py b/bonsai_ext/vendor/oscar_kv.py
+@@ -194,6 +240,7 @@
+             self._solo_prefill)
+ 
+     def schedule(self, throttle_prefills: bool = False):
++        self._pick_spec_len()
+         self._plan_step_prefill()
+         hidden = None
+         if self._prio_active():
 --- a/bonsai_ext/vendor/oscar_kv.py
 +++ b/bonsai_ext/vendor/oscar_kv.py
 @@ -32,6 +32,7 @@
@@ -196,7 +241,6 @@ diff -ruN a/bonsai_ext/vendor/oscar_kv.py b/bonsai_ext/vendor/oscar_kv.py
 +    else:
 +        for win, bt, sl in items:
 +            win.update(bt, sl)
-diff -ruN a/bonsai_ext/vendor/turboquant_attn.py b/bonsai_ext/vendor/turboquant_attn.py
 --- a/bonsai_ext/vendor/turboquant_attn.py
 +++ b/bonsai_ext/vendor/turboquant_attn.py
 @@ -472,8 +472,10 @@
