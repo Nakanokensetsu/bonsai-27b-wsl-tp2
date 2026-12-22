@@ -1,0 +1,38 @@
+diff -ruN a/vllm_quantpack/exl3/linear.py b/vllm_quantpack/exl3/linear.py
+--- a/vllm_quantpack/exl3/linear.py
++++ b/vllm_quantpack/exl3/linear.py
+@@ -362,6 +362,14 @@
+                 ranges = [(a, b)]
+             else:
+                 ranges = col_ranges(total, logical_parts(parts.get(s), len(t["out_local"])), t["out_local"], rank, tp)
++            if tr and vocab is not None and not on_block(ranges):
++                # 2026-12-22: 出口の表。128 の境目まで広げて切り、余りの列だけ捨てる(丸ごとは置かない)
++                a, b = ranges[0]
++                a2, b2 = a // 128 * 128, min(-(-b // 128) * 128, total)
++                tr[s] = tr[s][:, a2 // 16:b2 // 16].contiguous()
++                svh[s] = svh[s][a2:b2].contiguous()
++                sel.extend(range(a - a2, b - a2))
++                continue
+             if tr and not on_block(ranges):
+                 # Not on a 128-column block (exllamav3's TP granularity; the reconstruct kernel rejects an output width
+                 # that is not a multiple of 128, e.g. Flash-Next shared_expert gate_up: 320 per GPU): keep the whole
+diff -ruN a/vllm_quantpack/exl3/names.py b/vllm_quantpack/exl3/names.py
+--- a/vllm_quantpack/exl3/names.py
++++ b/vllm_quantpack/exl3/names.py
+@@ -18,6 +18,7 @@
+     "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+     "gate_up_proj": ["gate_proj", "up_proj"],
+     "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
++    "output_gate_proj": ["gate_proj"],   # Muse Glimmer(vLLM が self_attn.gate_proj を改名する)
+     # Inkling2 attention (vLLM models/inkling2, model.py _shards); attn_sink_proj stays BF16 in an EXL3 pack
+     "qkvr": ["wq_du", "wr_du", "gate_attn", "attn_sink_proj", "wk_dv", "wv_dv"],
+ }
+@@ -25,7 +26,7 @@
+ # Multimodal models add tree segments ("language_model.model.") that the pack manifest does not have ("backbone.",
+ # "model."); both sides are compared without them. Inkling2 packs keep the checkpoint tree "model.llm." that vLLM
+ # renames to "model.", so it is stripped before "model.".
+-_LEADS = ("language_model.model.", "language_model.backbone.", "model.llm.", "model.", "backbone.")
++_LEADS = ("model.language_model.", "language_model.model.", "language_model.backbone.", "model.llm.", "model.", "backbone.")
+ 
+ 
+ def slot(shard_id) -> int:

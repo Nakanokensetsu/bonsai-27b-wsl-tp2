@@ -25,6 +25,7 @@ PTQ1_0 への詰め直し: [PTQ1_0版の重みをHFで公開(Qiita)](https://qii
 | `kvcache_prune.sh` | SSD に退避した KV の掃除(vLLM は自分では消さない)。`serve.sh` が10分ごとに実行 |
 | `script_ban/` | 指定した文字種(キリル文字など)を出さない logits processor |
 | `ssd_embed/` | 埋め込みを SSD に置くための書き出しスクリプトと、GPU に残す語の一覧 |
+| `glimmer/` | Muse Glimmer 1.5 30B(EXL3 3.0bit)を同じ環境で動かすための追加分。説明は [glimmer/README.md](glimmer/README.md) |
 | `turboquant_ext/` | (任意)`turboquant_4bit_nc` を使う場合の CUDA 高速経路(`bonsai_ext` に入る) |
 
 プラグイン: [Nakanokensetsu/bonsai-vllm](https://github.com/Nakanokensetsu/bonsai-vllm/tree/bonsai-tp2-wsl)(`bonsai-tp2-wsl` ブランチ)。[fraserprice/bonsai-vllm](https://github.com/fraserprice/bonsai-vllm) のフォークで、TP=2 対応・int8 prefill・dp4a decode・int8 AllReduce・PTQ1_0 の読み込みを足したものです。

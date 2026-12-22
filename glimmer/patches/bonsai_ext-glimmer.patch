@@ -1,0 +1,167 @@
+diff -ruN a/bonsai_ext/__init__.py b/bonsai_ext/__init__.py
+--- a/bonsai_ext/__init__.py
++++ b/bonsai_ext/__init__.py
+@@ -196,4 +196,19 @@
+     from bonsai_ext import langfix
+ 
+     langfix.install()
++    from bonsai_ext import pad_full_skip
++
++    pad_full_skip.install()
++    pad_full_skip.install_align()
++    from bonsai_ext import parser_drop_cache
++
++    parser_drop_cache.install()
++    if os.environ.get("BONSAI_EXL3") == "1":
++        # vllm-quantpack からは EXL3 の読み込みだけを使う(KV や他機種向けの差し替えは、この拡張と順番がぶつかる)
++        from vllm.model_executor.layers.quantization import register_quantization_config
++        from vllm_quantpack.exl3.layers import patch_embedding_layers
++        from vllm_quantpack.exl3.linear import Exl3Config
++
++        register_quantization_config("exl3")(Exl3Config)
++        patch_embedding_layers(logger)
+     logger.info("bonsai_ext: loaded (vendored %d modules, %d OSCAR dtypes)", len(VENDORED), len(OSCAR_DTYPES))
+diff -ruN a/bonsai_ext/models.py b/bonsai_ext/models.py
+--- a/bonsai_ext/models.py
++++ b/bonsai_ext/models.py
+@@ -74,6 +74,9 @@
+         from vllm.model_executor.models import qwen3_5, qwen3_5_mtp
+ 
+         mods = [qwen3_5, qwen3_5_mtp]
++        # Glimmer: muse_glimmer の embed_tokens も SSD へ
++        from vllm.model_executor.models import muse_glimmer
++        mods.append(muse_glimmer)
+         # 0.34+: on CUDA, Qwen3.5 lives in vllm.models.qwen3_5.nvidia (new eager+breakable-graph code).
+         for name in ("vllm.models.qwen3_5.nvidia.model", "vllm.models.qwen3_5.nvidia.mtp"):
+             try:
+diff -ruN a/bonsai_ext/vendor/oscar_kv.py b/bonsai_ext/vendor/oscar_kv.py
+--- a/bonsai_ext/vendor/oscar_kv.py
++++ b/bonsai_ext/vendor/oscar_kv.py
+@@ -32,6 +32,7 @@
+ """
+ 
+ import math
++import os
+ from dataclasses import dataclass
+ 
+ import torch
+@@ -1025,3 +1026,95 @@
+         ),
+         key=nbytes,
+     )
++
++
++# ---------------------------------------------------- 2026-12-22 batched window update
++# BONSAI_WINDOW_BATCH=1: Glimmer has one KV cache group per layer, so OscarWindow.update ran once per
++# group (~84 small kernels each). Queue the requests and run them as one batched update at the last group.
++
++
++class WindowArena:
++    def __init__(self, groups, num_pages, rows, device):
++        kw = dict(device=device)
++        self.page_map = torch.full((groups, num_pages + 1), -1, dtype=torch.int32, **kw)
++        self.row_owner = torch.full((groups, rows + 1), -1, dtype=torch.int32, **kw)
++        self.last_used = torch.zeros((groups, rows + 1), dtype=torch.int64, **kw)
++        self.step = torch.zeros(1, dtype=torch.int64, **kw)
++
++    def adopt(self, g, win):
++        """組 g の OscarWindow の表を、この置き場の1行(ビュー)に差し替える。グラフを撮る前に呼ぶこと。"""
++        win.page_map, win.row_owner = self.page_map[g], self.row_owner[g]
++        win.last_used, win.step = self.last_used[g], self.step
++
++
++def update_all(ar, win, block_tables, seq_lens):
++    """block_tables: (組, 要求, 幅)。win は寸法を読むためだけに使う(全組で共通)。"""
++    P, R = ar.page_map.shape[1] - 1, win.rows
++    G, B, W = block_tables.shape
++    L = seq_lens.long()
++    idx = ((L - win.fmt.recent).clamp(min=0) // win.page)[:, None] + win._ar[None, :]
++    idx = torch.cat([idx, win._ar_sink[None, :].expand(B, -1)], 1)
++    valid = (idx * win.page < L[:, None]) & (idx < W)
++    blk = torch.gather(block_tables, 2, idx.clamp(max=W - 1)[None].expand(G, -1, -1)).long()
++    valid = valid[None] & (blk >= 0) & (blk < P)
++    blk = torch.where(valid, blk, P).flatten(1)
++    valid = valid.flatten(1)
++    row = ar.page_map.gather(1, blk).long()
++    hit = valid & (row >= 0) & (ar.row_owner.gather(1, row.clamp(min=0)).long() == blk)
++    ar.step += 1
++    step = ar.step.expand(blk.shape)
++    hrow = torch.where(hit, row, R)
++    ar.last_used.scatter_(1, hrow, step)
++    miss = valid & ~hit
++    skey, order = torch.sort(torch.where(miss, blk, P + 1), dim=1)
++    fs = torch.ones_like(miss)
++    fs[:, 1:] = skey[:, 1:] != skey[:, :-1]
++    first = torch.zeros_like(miss).scatter_(1, order, fs) & miss
++    in_use = torch.zeros_like(ar.last_used).scatter_(1, hrow, 1)[:, :R]
++    cand = torch.argsort(in_use * (1 << 62) + ar.last_used[:, :R], dim=1)
++    k = torch.cumsum(first.long(), 1) - 1
++    first &= k < (in_use == 0).sum(1, keepdim=True)
++    new_row = torch.where(first, cand.gather(1, k.clamp(min=0, max=R - 1)), R)
++    ar.page_map.scatter_(1, torch.where(first, blk, P), new_row.int())
++    ar.row_owner.scatter_(1, new_row, torch.where(first, blk, -1).int())
++    ar.last_used.scatter_(1, new_row, step)
++
++
++WINDOW_BATCH = os.environ.get("BONSAI_WINDOW_BATCH", "0") == "1"
++_ARENAS: dict = {}
++
++
++def adopt_window(win: OscarWindow) -> None:
++    """Move a fresh window's tables into a shared arena row (before any CUDA graph capture)."""
++    if not WINDOW_BATCH:
++        return
++    groups = len({id(h) for h in _WINDOWS.values()})
++    key = (win.page_map.shape[0] - 1, win.rows, win.page, str(win.page_map.device))
++    ar = _ARENAS.get(key)
++    if ar is None or ar.n >= ar.page_map.shape[0]:
++        ar = _ARENAS[key] = WindowArena(groups, key[0], win.rows, win.page_map.device)
++        ar.n, ar.pending = 0, {}
++    ar.adopt(ar.n, win)
++    win.arena, win.arena_row = ar, ar.n
++    ar.n += 1
++
++
++def queue_update(win: OscarWindow, block_table: torch.Tensor, seq_lens: torch.Tensor) -> None:
++    ar = getattr(win, "arena", None)
++    if ar is None or ar.n != ar.page_map.shape[0]:
++        win.update(block_table, seq_lens)
++        return
++    if win.arena_row in ar.pending:  # a build was abandoned half way: do not lose it
++        flush_updates(ar)
++    ar.pending[win.arena_row] = (win, block_table, seq_lens)
++    if len(ar.pending) == ar.n:
++        flush_updates(ar)
++
++
++def flush_updates(ar) -> None:
++    items, ar.pending = [ar.pending[g] for g in sorted(ar.pending)], {}
++    if len(items) == ar.n and len({i[1].shape for i in items}) == 1:
++        update_all(ar, items[0][0], torch.stack([i[1] for i in items]), items[0][2])
++    else:
++        for win, bt, sl in items:
++            win.update(bt, sl)
+diff -ruN a/bonsai_ext/vendor/turboquant_attn.py b/bonsai_ext/vendor/turboquant_attn.py
+--- a/bonsai_ext/vendor/turboquant_attn.py
++++ b/bonsai_ext/vendor/turboquant_attn.py
+@@ -472,8 +472,10 @@
+         )
+ 
+         if self._oscar and self._oscar_window.win is not None:
+-            self._oscar_window.win.update(
+-                cam.block_table_tensor[: cam.num_reqs], cam.seq_lens[: cam.num_reqs]
++            oscar_kv.queue_update(
++                self._oscar_window.win,
++                cam.block_table_tensor[: cam.num_reqs],
++                cam.seq_lens[: cam.num_reqs],
+             )
+ 
+         spec_seq_lens = spec_block_table = None
+@@ -1626,6 +1628,7 @@
+             holder.win = oscar_kv.OscarWindow(
+                 fmt, kv_cache.shape[0], page, rows, kv_cache.device
+             )
++            oscar_kv.adopt_window(holder.win)
+             logger.info_once(
+                 "OSCAR recent window: %d staging pages (%d windows) per layer",
+                 rows,
