@@ -7,9 +7,10 @@
 | パス | 内容 |
 |---|---|
 | `patches/vllm-quantpack-0.1.19-glimmer.patch` | [vllm-quantpack](https://github.com/jramirez-uab/vllm-quantpack) への直し。重みの名前の対応2つと、lm_head を128列の境目で2枚に分ける処理 |
-| `patches/bonsai_ext-glimmer.patch` | `bonsai_ext` への追加。Glimmer の埋め込みの SSD 置き、OSCAR KV の窓の表の一括更新、EXL3 の登録 |
+| `patches/bonsai_ext-glimmer.patch` | `bonsai_ext` への追加。Glimmer の埋め込みの SSD 置き、OSCAR KV の窓の表の一括更新、EXL3 の登録、長い資料と短い質問の読む順番(`scheduler.py`) |
 | `ext/pad_full_skip.py` | 窓付きの層と全体を見る層が混ざるモデルで、縮めた KV と縮めない KV の置き場の大きさを揃える |
 | `ext/parser_drop_cache.py` | 出力の解析器を作るたびに特別なトークン(2,044個)の正規表現をコンパイルしていたのを、使い回しにする。本家では [vllm#63161](https://github.com/vllm-project/vllm/pull/63161) で修正済み(0.35.0 には未収録) |
+| `warmup.py` | 起動直後に人数と長さの組み合わせをひと通り流す。OSCAR のカーネルは組み合わせごとに初回だけコンパイルされ、その間は全員の出力が約3秒止まるため |
 | `setup.sh` | 上の2つの差分を当てて `overlay/` に組み立て、ExLlamaV3 1.7.5 の計算部品をビルドする |
 | `make_hot_ids.py` | 埋め込みのうち GPU に残す語を、手元の文章から選ぶ |
 | `serve.sh` | 起動スクリプト |
@@ -40,6 +41,12 @@ GPU に残す語の一覧は同梱していません。自分の会話から選�
 | `CAPTURE` | `[1,2,4,8]` | CUDA グラフを撮る本数。`SEQS` に合わせる |
 | `LEN` | `auto` | 最大の長さ。上の `KV_BYTES` だと 481,792 トークン |
 | `KV` | `turboquant_k3v2_oscar` | 全体を見る13層の KV の形式(キー3bit・値2bit)。直近2,048トークンだけを見る39層は縮めない |
+| `PRISM_AR_INT8` | 1 | 192行以上をまとめて読むとき、GPU 間の足し合わせを8bitで送る([bonsai-vllm](https://github.com/Nakanokensetsu/bonsai-vllm/tree/bonsai-tp2-wsl) の部品)。1トークンずつ書くときは16bitのまま |
+| `VLLM_STEP_PREFILL_CAP` / `VLLM_PREFILL_EVERY` | 512 / 10 | 誰かが書いている間、長い資料は10回に1回、512トークンずつ読む。`1024` / `3` にすると資料は早く読めるが、書いている人は6トークン/秒まで落ちる |
+| `VLLM_SMALL_PROMPT` | 384 | 残りがこれ以下の質問は間引かずに毎回通す |
+| `VLLM_CAP_BACKLOG` | 60000 | 未読の合計がこれを超えたら、間引かずに全力で読む |
+| `VLLM_SRPT_IDLE` | 1 | 誰も書いていないときも、短い順に読む |
+| `WARMUP` | 1 | 起動後の慣らし(約1分)。結果は `warmup.log` |
 
 16人で使うとき: `KV_BYTES=2684354560 SEQS=16 CAPTURE=[1,2,4,8,16] ./serve.sh`
 
@@ -49,12 +56,22 @@ RTX 5070 12GB × 2(2枚目は PCIe x4)、WSL2、2026-12-22。`KV_BYTES=268435456
 
 | 同時 | 全体の速さ(待ち時間込み) | 最初の文字まで(最大) |
 |---|---|---|
-| 1 | 51〜55 tok/s | 0.08〜0.21秒 |
-| 4 | 139〜140 tok/s | 0.29〜0.33秒 |
-| 8 | 251〜254 tok/s | 0.32〜0.36秒 |
-| 16 | 423〜441 tok/s | 0.49〜0.52秒 |
+| 1 | 55 tok/s | 0.08秒 |
+| 4 | 145 tok/s | 0.25〜0.26秒 |
+| 8 | 259〜262 tok/s | 0.34〜0.35秒 |
+| 16 | 416〜418 tok/s | 0.59〜0.71秒 |
 
-`parser_drop_cache` が無いと、16人のときの最初の文字は最大18.8秒、全体は162 tok/s でした。GPU の使用量は1枚で最大9.9GiB です。
+`parser_drop_cache` が無いと、16人のときの最初の文字は最大18.8秒、全体は162 tok/s でした。GPU の使用量は1枚で最大10.3GiB です。
+
+長い資料(1人約8,000トークン、別々の内容)を同時に渡したとき、最初の文字まで(中央 / 最大):
+
+| 同時 | 16bit・到着順 | 8bit・到着順 | 8bit・書いている人を優先(既定) |
+|---|---|---|---|
+| 1 | 5.5秒 | 3.7秒 | 3.6秒 |
+| 4 | 18.6 / 19.3秒 | 13.5 / 14.1秒 | 24.9 / 32.5秒 |
+| 16 | 47.2 / 77.1秒 | 35.4 / 61.1秒 | 32.4 / 85.8秒 |
+
+既定の設定は、書いている人の速さ(2→22トークン/秒)と短い質問の待ち(9.6→0.4秒)を優先します。全員が長い資料を渡す使い方なら `VLLM_STEP_PREFILL_CAP=0 VLLM_SRPT_IDLE=0` のほうが早く終わります。
 
 ## 注意
 

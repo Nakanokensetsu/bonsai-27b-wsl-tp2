@@ -5,3 +5,4 @@ glimmer/extso/
 glimmer/build/
 glimmer/model/
 glimmer/embed_ssd/
+glimmer/warmup.log
